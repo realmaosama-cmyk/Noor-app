@@ -1,8 +1,9 @@
-name: NOOR Android validation and APK
+name: NOOR validate and build signed APK
 
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -18,10 +19,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Checkout source
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Resolve NOOR project directory
+      - name: Resolve project (root pubspec or newest NOOR ZIP in repo root)
         id: project
         shell: bash
         run: |
@@ -31,44 +32,47 @@ jobs:
           else
             mkdir -p "$RUNNER_TEMP/noor-source"
             python3 - "$GITHUB_WORKSPACE" "$RUNNER_TEMP/noor-source" <<'PYZIP'
-          import re
-          import sys
-          import zipfile
+          import re, sys, zipfile
           from pathlib import Path, PurePosixPath
-
-          root, destination = map(Path, sys.argv[1:])
-          candidates = []
+          root, dest = map(Path, sys.argv[1:])
+          found = []
           for archive in root.glob('*.zip'):
               try:
-                  with zipfile.ZipFile(archive) as bundle:
-                      entries = [n for n in bundle.namelist()
-                                 if PurePosixPath(n).name == 'pubspec.yaml']
-                      if not entries:
+                  with zipfile.ZipFile(archive) as z:
+                      if z.testzip() is not None:
                           continue
-                      # Prefer the latest explicitly versioned NOOR continuation archive.
-                      match = re.search(r'_R(\d+)(?:\.|$)', archive.name, re.I)
-                      version = int(match.group(1)) if match else 0
-                      preferred = 1 if 'NOOR' in archive.name.upper() else 0
-                      candidates.append((preferred, version, archive.name, archive, entries[0]))
+                      if not any(PurePosixPath(n).name == 'pubspec.yaml' for n in z.namelist()):
+                          continue
               except (OSError, zipfile.BadZipFile):
                   continue
-
-          if not candidates:
-              raise SystemExit('No ZIP archive containing pubspec.yaml was found in the repository root.')
-          _, _, _, archive, pubspec_entry = max(candidates)
-          with zipfile.ZipFile(archive) as bundle:
-              for info in bundle.infolist():
-                  target = (destination / info.filename).resolve()
-                  if target != destination.resolve() and destination.resolve() not in target.parents:
-                      raise SystemExit(f'Unsafe path in source archive: {info.filename}')
-              bundle.extractall(destination)
-          print(f'Using source archive: {archive.name}')
+              m = re.search(r'_R(\d+)', archive.name, re.I)
+              found.append((int(m.group(1)) if m else 0, archive.name, archive))
+          if not found:
+              raise SystemExit('No ZIP with pubspec.yaml found in repository root.')
+          _, name, archive = max(found)
+          with zipfile.ZipFile(archive) as z:
+              base = dest.resolve()
+              for info in z.infolist():
+                  target = (dest / info.filename).resolve()
+                  if target != base and base not in target.parents:
+                      raise SystemExit(f'Unsafe path in archive: {info.filename}')
+              z.extractall(dest)
+          print(f'Using source archive: {name}')
           PYZIP
-            PUBSPEC="$(find "$RUNNER_TEMP/noor-source" -name pubspec.yaml -print -quit)"
+            PUBSPEC="$(find "$RUNNER_TEMP/noor-source" -name pubspec.yaml -not -path '*/.dart_tool/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)"
             test -n "$PUBSPEC"
             PROJECT_DIR="$(dirname "$PUBSPEC")"
           fi
+          test -f "$PROJECT_DIR/lib/main.dart"
+          test -f "$PROJECT_DIR/android/app/src/main/AndroidManifest.xml"
           echo "path=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          grep -m1 '^version:' "$PROJECT_DIR/pubspec.yaml"
+
+      - name: Offline structural checks and content validation
+        working-directory: ${{ steps.project.outputs.path }}
+        run: |
+          python3 tool/static_checks.py .
+          python3 .github/scripts/validate_noor_content.py assets/content/legacy
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -82,7 +86,7 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Show toolchain versions
+      - name: Toolchain versions
         run: |
           flutter --version
           dart --version
@@ -100,85 +104,101 @@ jobs:
         working-directory: ${{ steps.project.outputs.path }}
         run: flutter analyze
 
-      - name: Run tests
+      - name: Test
         working-directory: ${{ steps.project.outputs.path }}
         run: flutter test --reporter expanded
 
-      - name: Prepare existing release signing key
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+      - name: Configure signing
+        id: signing
         working-directory: ${{ steps.project.outputs.path }}
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          IS_RELEASE_REF: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/') }}
         shell: bash
         run: |
           set -euo pipefail
-          : "${KEYSTORE_BASE64:?Missing KEYSTORE_BASE64 secret}"
-          : "${KEYSTORE_PASSWORD:?Missing KEYSTORE_PASSWORD secret}"
-          : "${KEY_ALIAS:?Missing KEY_ALIAS secret}"
-          : "${KEY_PASSWORD:?Missing KEY_PASSWORD secret}"
-          mkdir -p android/app
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/noor-upload.jks
-          test -s android/app/noor-upload.jks
-          python3 - <<'PY'
+          mkdir -p "$RUNNER_TEMP/noor-signing"
+          if [ "$IS_FORK_PR" != "true" ] && [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/noor-signing/release.jks"
+            test -s "$RUNNER_TEMP/noor-signing/release.jks"
+            python3 - <<'PY'
           import os
           from pathlib import Path
-          def prop(value):
-              value = value.replace('\\', '\\\\').replace('\n', '\\n').replace('\r', '\\r')
-              return ''.join(('\\' + ch) if ch in '=:# !' else ch for ch in value)
+          def prop(v):
+              v = v.replace('\\', '\\\\').replace('\n', '\\n').replace('\r', '\\r')
+              return ''.join(('\\' + c) if c in '=:# !' else c for c in v)
           lines = [
-              'storeFile=noor-upload.jks',
+              'storeFile=' + prop(os.environ['RUNNER_TEMP'] + '/noor-signing/release.jks'),
               'storePassword=' + prop(os.environ['KEYSTORE_PASSWORD']),
               'keyAlias=' + prop(os.environ['KEY_ALIAS']),
               'keyPassword=' + prop(os.environ['KEY_PASSWORD']),
           ]
           Path('android/key.properties').write_text('\n'.join(lines) + '\n', encoding='utf-8')
           PY
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+          else
+            if [ "$IS_RELEASE_REF" = "true" ]; then
+              echo "::error::Release signing secrets are missing; refusing to build a release APK on main/tags."
+              exit 1
+            fi
+            keytool -genkeypair -keystore "$RUNNER_TEMP/noor-signing/ci.jks" \
+              -storepass android -alias ci -keypass android \
+              -dname "CN=NOOR CI,O=NOOR,C=EG" -keyalg RSA -keysize 2048 -validity 30
+            printf 'storeFile=%s\nstorePassword=android\nkeyAlias=ci\nkeyPassword=android\n' \
+              "$RUNNER_TEMP/noor-signing/ci.jks" > android/key.properties
+            echo "mode=ci" >> "$GITHUB_OUTPUT"
+            echo "::warning::Built with a throwaway CI key. This APK is for testing only, not a release."
+          fi
 
-      - name: Build signed release APK
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+      - name: Build release APK
         working-directory: ${{ steps.project.outputs.path }}
         run: flutter build apk --release
 
-      - name: Verify APK signature
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+      - name: Verify APK signature and version
         working-directory: ${{ steps.project.outputs.path }}
         shell: bash
         run: |
           set -euo pipefail
           APK="build/app/outputs/flutter-apk/app-release.apk"
           test -s "$APK"
-          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
-          test -n "$APKSIGNER"
-          "$APKSIGNER" verify --verbose "$APK"
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          "$BT/apksigner" verify --verbose --print-certs "$APK"
+          VERSION="$(grep -m1 '^version:' pubspec.yaml | sed 's/version:[[:space:]]*//')"
+          NAME="${VERSION%%+*}"; CODE="${VERSION##*+}"
+          BADGING="$("$BT/aapt2" dump badging "$APK" | head -n 1)"
+          echo "$BADGING"
+          echo "$BADGING" | grep -q "versionName='$NAME'"
+          echo "$BADGING" | grep -q "versionCode='$CODE'"
 
-      - name: Remove signing material before source packaging
-        if: always() && steps.project.outputs.path != ''
-        working-directory: ${{ steps.project.outputs.path }}
-        run: rm -f android/key.properties android/app/noor-upload.jks android/local.properties
+      - name: Remove signing material
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/noor-signing"
+          rm -f "${{ steps.project.outputs.path }}/android/key.properties"
 
-      - name: Package validated source
+      - name: Package validated (formatted) source
         working-directory: ${{ steps.project.outputs.path }}
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf .dart_tool .packages android/.gradle
-          mkdir -p "$RUNNER_TEMP/noor-package"
-          zip -qr "$RUNNER_TEMP/NOOR_Source.zip" . -x '.git/*' '.dart_tool/*' 'build/*' 'android/.gradle/*'
+          rm -rf .dart_tool android/.gradle android/local.properties
+          zip -qr "$RUNNER_TEMP/NOOR_Source_validated.zip" . -x '.git/*' 'build/*'
 
-      - name: Upload signed APK
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: NOOR-APK-Release
+          name: ${{ steps.signing.outputs.mode == 'release' && 'NOOR-APK-Release-Signed' || 'NOOR-APK-CI-TestKey-NOT-FOR-RELEASE' }}
           if-no-files-found: error
           path: ${{ steps.project.outputs.path }}/build/app/outputs/flutter-apk/app-release.apk
 
-      - name: Upload validated source archive
+      - name: Upload validated source
         uses: actions/upload-artifact@v4
         with:
-          name: NOOR-Source-Package
+          name: NOOR-Source-Validated
           if-no-files-found: error
-          path: ${{ runner.temp }}/NOOR_Source.zip
+          path: ${{ runner.temp }}/NOOR_Source_validated.zip
